@@ -2,10 +2,12 @@ package lib
 
 import (
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -253,7 +255,7 @@ users:
 
 	files, err := client.ReadDir("/")
 	require.NoError(t, err)
-	require.Len(t, files, 5)
+	require.Len(t, files, 4) // the forbidden directory "c" is not listed
 
 	err = client.Write("/foo.txt", []byte("new"), 0666)
 	require.NoError(t, err)
@@ -374,7 +376,7 @@ users:
 
 	files, err := client.ReadDir("/prefix")
 	require.NoError(t, err)
-	require.Len(t, files, 5)
+	require.Len(t, files, 4) // the forbidden directory "c" is not listed
 
 	err = client.Write("/prefix/foo.txt", []byte("new"), 0666)
 	require.NoError(t, err)
@@ -479,4 +481,109 @@ users:
 		err = client.Copy("/foo.txt", "/copy.txt", false)
 		require.ErrorContains(t, err, "403")
 	})
+}
+
+func doRequest(t *testing.T, method, url string, headers map[string]string) int {
+	req, err := http.NewRequest(method, url, strings.NewReader(""))
+	require.NoError(t, err)
+	req.SetBasicAuth("basic", "basic")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	res, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = res.Body.Close()
+	return res.StatusCode
+}
+
+func TestServerRulesCannotBeBypassed(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{
+		"pub/foo.txt":      []byte("foo"),
+		"a/secret.txt":     []byte("secret"),
+		"a/b/ro.txt":       []byte("ro"),
+		"priv/secret.txt":  []byte("secret"),
+		"other/priv/x.txt": []byte("x"),
+	})
+
+	srv := makeTestServer(t, fmt.Sprintf(`
+directory: %s
+permissions: CRUD
+
+users:
+  - username: basic
+    password: basic
+    rules:
+    - path: "/a/b/"
+      permissions: R
+    - path: "/a/secret.txt"
+      permissions: none
+    - path: "/priv/"
+      permissions: none
+`, dir))
+
+	exists := func(name string) {
+		_, err := os.Stat(filepath.Join(dir, name))
+		require.NoError(t, err, name)
+	}
+
+	// Path traversal and duplicate slashes.
+	require.Equal(t, 403, doRequest(t, "GET", srv.URL+"/pub/../priv/secret.txt", nil))
+	require.Equal(t, 403, doRequest(t, "GET", srv.URL+"//priv/secret.txt", nil))
+	require.Equal(t, 403, doRequest(t, "GET", srv.URL+"/pub/..//a/./secret.txt", nil))
+
+	// Directory with and without trailing slash.
+	require.Equal(t, 403, doRequest(t, "PROPFIND", srv.URL+"/priv", nil))
+	require.Equal(t, 403, doRequest(t, "DELETE", srv.URL+"/priv", nil))
+	require.Equal(t, 403, doRequest(t, "DELETE", srv.URL+"/a/b", nil))
+	exists("priv/secret.txt")
+	exists("a/b/ro.txt")
+
+	// Operations on parents of protected resources.
+	require.Equal(t, 403, doRequest(t, "DELETE", srv.URL+"/a/", nil))
+	require.Equal(t, 403, doRequest(t, "COPY", srv.URL+"/a/", map[string]string{"Destination": srv.URL + "/a2/"}))
+	require.Equal(t, 403, doRequest(t, "MOVE", srv.URL+"/a/", map[string]string{"Destination": srv.URL + "/a2/"}))
+	require.Equal(t, 403, doRequest(t, "MOVE", srv.URL+"/other/priv", map[string]string{"Destination": srv.URL + "/priv"}))
+	require.Equal(t, 403, doRequest(t, "COPY", srv.URL+"/pub/", map[string]string{"Destination": srv.URL + "/a/"}))
+	require.Equal(t, 403, doRequest(t, "COPY", srv.URL+"/pub/", map[string]string{"Destination": srv.URL + "/pub/../priv/x/"}))
+	exists("a/secret.txt")
+	exists("a/b/ro.txt")
+	exists("priv/secret.txt")
+	_, err := os.Stat(filepath.Join(dir, "a2"))
+	require.True(t, os.IsNotExist(err))
+
+	// Unprotected trees still work.
+	require.Equal(t, 201, doRequest(t, "COPY", srv.URL+"/pub/", map[string]string{"Destination": srv.URL + "/pub2/"}))
+	require.Equal(t, 204, doRequest(t, "DELETE", srv.URL+"/pub2/", nil))
+
+	// Protected entries are not listed.
+	client := gowebdav.NewClient(srv.URL, "basic", "basic")
+	files, err := client.ReadDir("/a")
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+	require.Equal(t, "b", files[0].Name())
+}
+
+func TestServerLockPermissions(t *testing.T) {
+	t.Parallel()
+
+	dir := makeTestDirectory(t, map[string][]byte{
+		"foo.txt": []byte("foo"),
+	})
+
+	srv := makeTestServer(t, fmt.Sprintf(`
+directory: %s
+permissions: R
+
+users:
+  - username: basic
+    password: basic
+`, dir))
+
+	// Read-only users can neither create files through LOCK nor lock others out.
+	require.Equal(t, 403, doRequest(t, "LOCK", srv.URL+"/new.txt", nil))
+	require.Equal(t, 403, doRequest(t, "LOCK", srv.URL+"/foo.txt", nil))
+	_, err := os.Stat(filepath.Join(dir, "new.txt"))
+	require.True(t, os.IsNotExist(err))
 }

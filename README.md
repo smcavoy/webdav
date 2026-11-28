@@ -103,7 +103,10 @@ permissions: R
 # The default permissions rules for users. Default is none. Rules are applied
 # from last to first, that is, the first rule that matches the request, starting
 # from the end, will be applied to the request. Rule paths are always relative to
-# the user's directory.
+# the user's directory. Operations on a directory (DELETE, COPY, MOVE) are only
+# allowed if they are allowed for everything inside it, and entries that cannot
+# be read are not listed. Locking a file requires the Update permission (or
+# Create, if it does not exist yet).
 rules: []
 
 # The behavior of redefining the rules for users. It can be:

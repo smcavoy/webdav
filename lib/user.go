@@ -1,6 +1,8 @@
 package lib
 
 import (
+	"crypto/sha256"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"os"
@@ -21,7 +23,9 @@ func (u User) checkPassword(input string) bool {
 		return bcrypt.CompareHashAndPassword([]byte(savedPassword), []byte(input)) == nil
 	}
 
-	return u.Password == input
+	// Compare digests so that neither content nor length leak through timing.
+	a, b := sha256.Sum256([]byte(u.Password)), sha256.Sum256([]byte(input))
+	return subtle.ConstantTimeCompare(a[:], b[:]) == 1
 }
 
 func (u *User) Validate(noPassword bool) error {
@@ -35,7 +39,7 @@ func (u *User) Validate(noPassword bool) error {
 
 		u.Username = os.Getenv(env)
 		if u.Username == "" {
-			return fmt.Errorf("invalid user %q: username environment variable is empty", u.Username)
+			return fmt.Errorf("invalid user %q: username environment variable is empty", "{env}"+env)
 		}
 	}
 
