@@ -4,13 +4,20 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 )
 
 type request struct {
-	method      string
+	method string
+	// path and destination are always clean, absolute and without trailing
+	// slash (except for the root), so they match what the file system resolves.
 	path        string
 	destination string
+	// srcDir and dstDir tell whether path and destination are (or will be)
+	// directories.
+	srcDir bool
+	dstDir bool
 }
 
 func newRequest(r *http.Request, prefix string) (*request, error) {
@@ -24,34 +31,32 @@ func newRequest(r *http.Request, prefix string) (*request, error) {
 			return nil, errors.New("invalid destination header")
 		}
 
-		if prefix != "" {
-			destination = strings.TrimPrefix(u.Path, prefix)
-			if len(destination) >= len(u.Path) {
-				return nil, errors.New("invalid url prefix")
-			}
-		}
-
-		if !strings.HasPrefix(destination, "/") {
-			destination = "/" + destination
-		}
-
-		ctx.destination = destination
-	}
-
-	path := r.URL.Path
-
-	if prefix != "" {
-		path = strings.TrimPrefix(r.URL.Path, prefix)
-		if len(path) >= len(r.URL.Path) {
-			return nil, errors.New("invalid url prefix")
+		ctx.destination, err = stripPrefix(u.Path, prefix)
+		if err != nil {
+			return nil, err
 		}
 	}
 
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	var err error
+	ctx.path, err = stripPrefix(r.URL.Path, prefix)
+	if err != nil {
+		return nil, err
 	}
-
-	ctx.path = path
 
 	return ctx, nil
+}
+
+// stripPrefix removes the prefix from p and normalizes the result the same
+// way [webdav.Dir] does, such that permission rules are evaluated against the
+// path that is actually accessed (e.g., no ".." or duplicate slashes).
+func stripPrefix(p, prefix string) (string, error) {
+	if prefix != "" {
+		stripped := strings.TrimPrefix(p, prefix)
+		if len(stripped) >= len(p) {
+			return "", errors.New("invalid url prefix")
+		}
+		p = stripped
+	}
+
+	return path.Clean("/" + p), nil
 }

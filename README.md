@@ -103,7 +103,10 @@ permissions: R
 # The default permissions rules for users. Default is none. Rules are applied
 # from last to first, that is, the first rule that matches the request, starting
 # from the end, will be applied to the request. Rule paths are always relative to
-# the user's directory.
+# the user's directory. Operations on a directory (DELETE, COPY, MOVE) are only
+# allowed if they are allowed for everything inside it, and entries that cannot
+# be read are not listed. Locking a file requires the Update permission (or
+# Create, if it does not exist yet).
 rules: []
 
 # The behavior of redefining the rules for users. It can be:
@@ -186,6 +189,22 @@ The `allowed_*` properties are optional, the default value for each of them will
 
 1. Use `withCredentials = true` in javascript.
 2. Use the `username:password@host` syntax.
+
+## Features
+
+In addition to WebDAV class 1 and 2 (RFC 4918):
+
+- **Modification times**: clients can set the modification time of a resource
+  with the `X-OC-Mtime` header on `PUT`, or with `PROPPATCH` on the
+  `DAV:lastmodified` property (Unix timestamp or HTTP date) or on the
+  `Win32LastModifiedTime` and `Win32LastAccessTime` properties of the Windows
+  client. With rclone, use `vendor = owncloud`. Other properties are not stored.
+- **Preconditions**: `If-Match`, `If-None-Match` and `If-Unmodified-Since` are
+  honored on `PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `COPY` and `MOVE`, so that
+  clients can avoid overwriting changes made by others.
+- **Quota** (RFC 4331): directories report `DAV:quota-available-bytes` and
+  `DAV:quota-used-bytes`, taken from the file system that holds them. Not
+  available on NetBSD and OpenBSD.
 
 ## Caveats
 

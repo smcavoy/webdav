@@ -49,41 +49,45 @@ type UserPermissions struct {
 	RulesBehavior RulesBehavior
 }
 
-// Allowed checks if the user has permission to access a directory/file
-func (p UserPermissions) Allowed(r *request, fileExists func(string) bool) bool {
-	// For COPY and MOVE requests, we first check the permissions for the destination
-	// path. As soon as a rule matches and does not allow the operation at the destination,
-	// we fail immediately. If no rule matches, we check the global permissions.
-	if r.method == "COPY" || r.method == "MOVE" {
-		dst := r.destination
-		ruleMatched := false
-
+// permissionsFor returns the permissions that apply to the given path, as per
+// the last matching rule or the default permissions. Directories are matched
+// both with and without trailing slash, and both results are returned, such
+// that a rule for "/dir/" also protects "/dir" itself.
+func (p UserPermissions) permissionsFor(path string, isDir bool) []Permissions {
+	lookup := func(path string) Permissions {
 		for i := len(p.Rules) - 1; i >= 0; i-- {
-			if p.Rules[i].Matches(dst) {
-				ruleMatched = true
-				if !p.Rules[i].Permissions.AllowedDestination(r, fileExists) {
-					return false
-				}
-
-				// Only check the first rule that matches, similarly to the source rules.
-				break
+			if p.Rules[i].Matches(path) {
+				return p.Rules[i].Permissions
 			}
 		}
+		return p.Permissions
+	}
 
-		if !ruleMatched && !p.Permissions.AllowedDestination(r, fileExists) {
+	if isDir && path != "/" {
+		return []Permissions{lookup(path), lookup(path + "/")}
+	}
+	return []Permissions{lookup(path)}
+}
+
+// Allowed checks if the user has permission to access a directory/file
+func (p UserPermissions) Allowed(r *request, fileExists func(string) bool) bool {
+	// For COPY and MOVE requests, we also check the permissions for the
+	// destination path.
+	if r.method == "COPY" || r.method == "MOVE" {
+		for _, perm := range p.permissionsFor(r.destination, r.dstDir) {
+			if !perm.AllowedDestination(r, fileExists) {
+				return false
+			}
+		}
+	}
+
+	for _, perm := range p.permissionsFor(r.path, r.srcDir) {
+		if !perm.Allowed(r, fileExists) {
 			return false
 		}
 	}
 
-	// Go through rules beginning from the last one, and check the permissions at
-	// the source. The first matched rule returns.
-	for i := len(p.Rules) - 1; i >= 0; i-- {
-		if p.Rules[i].Matches(r.path) {
-			return p.Rules[i].Permissions.Allowed(r, fileExists)
-		}
-	}
-
-	return p.Permissions.Allowed(r, fileExists)
+	return true
 }
 
 func (p *UserPermissions) Validate() error {
@@ -164,7 +168,15 @@ func (p Permissions) Allowed(r *request, fileExists func(string) bool) bool {
 		return p.Read && p.Delete
 	case "DELETE":
 		return p.Delete
-	case "LOCK", "UNLOCK":
+	case "LOCK":
+		// Locking an unmapped URL creates an empty resource, and locking an
+		// existing one prevents others from modifying it.
+		if fileExists(r.path) {
+			return p.Update
+		} else {
+			return p.Create
+		}
+	case "UNLOCK":
 		return p.Create || p.Read || p.Update || p.Delete
 	default:
 		return false
