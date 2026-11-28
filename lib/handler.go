@@ -289,7 +289,7 @@ func (u *handlerUser) allowed(r *http.Request, req *request) bool {
 		return true
 	}
 
-	if req.srcDir && !(req.method == "COPY" && r.Header.Get("Depth") == "0") {
+	if req.srcDir && (req.method != "COPY" || r.Header.Get("Depth") != "0") {
 		ok := walkTree(ctx, u.raw, req.path, "", func(rel string, isDir bool) bool {
 			sub := &request{method: req.method, path: path.Join(req.path, rel), srcDir: isDir}
 			if copyOrMove {
