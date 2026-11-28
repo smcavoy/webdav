@@ -190,6 +190,22 @@ The `allowed_*` properties are optional, the default value for each of them will
 1. Use `withCredentials = true` in javascript.
 2. Use the `username:password@host` syntax.
 
+## Features
+
+In addition to WebDAV class 1 and 2 (RFC 4918):
+
+- **Modification times**: clients can set the modification time of a resource
+  with the `X-OC-Mtime` header on `PUT`, or with `PROPPATCH` on the
+  `DAV:lastmodified` property (Unix timestamp or HTTP date) or on the
+  `Win32LastModifiedTime` and `Win32LastAccessTime` properties of the Windows
+  client. With rclone, use `vendor = owncloud`. Other properties are not stored.
+- **Preconditions**: `If-Match`, `If-None-Match` and `If-Unmodified-Since` are
+  honored on `PUT`, `DELETE`, `PROPPATCH`, `MKCOL`, `COPY` and `MOVE`, so that
+  clients can avoid overwriting changes made by others.
+- **Quota** (RFC 4331): directories report `DAV:quota-available-bytes` and
+  `DAV:quota-used-bytes`, taken from the file system that holds them. Not
+  available on NetBSD and OpenBSD.
+
 ## Caveats
 
 ### Reverse Proxy Service

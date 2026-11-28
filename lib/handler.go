@@ -1,10 +1,12 @@
 package lib
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/rs/cors"
@@ -32,6 +34,7 @@ type Handler struct {
 	// dummyHash is compared against when the username is unknown, such that
 	// the response time does not reveal which usernames exist.
 	dummyHash []byte
+	locks     pathLocks
 }
 
 func newHandlerUser(c *Config, u User, ls webdav.LockSystem, logFunc func(*http.Request, error)) *handlerUser {
@@ -203,6 +206,50 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	info := &requestInfo{method: r.Method}
+	r = r.WithContext(context.WithValue(r.Context(), requestInfoKey{}, info))
+
+	switch r.Method {
+	case "PUT", "DELETE", "PROPPATCH", "MKCOL", "COPY", "MOVE":
+		// Partial updates are not supported, and must not be mistaken for
+		// full ones (RFC 7231, section 4.3.4).
+		if r.Method == "PUT" && r.Header.Get("Content-Range") != "" {
+			http.Error(w, "Content-Range is not supported", http.StatusBadRequest)
+			return
+		}
+
+		conditional := hasPreconditions(r)
+		if conditional || r.Method == "PUT" {
+			unlock := h.locks.lock(filepath.Join(user.Directory, filepath.FromSlash(req.path)))
+			defer unlock()
+		}
+
+		current, err := user.raw.Stat(r.Context(), req.path)
+		if err != nil {
+			current = nil
+		}
+
+		if conditional && !checkPreconditions(r, current) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+
+		if r.Method == "PUT" {
+			// Modification time sent by ownCloud compatible clients.
+			if mtime, ok := parseTime(r.Header.Get("X-OC-Mtime")); ok {
+				info.mtime = mtime
+				info.onMtime = func() {
+					w.Header().Set("X-OC-Mtime", "accepted")
+				}
+			}
+
+			// Replacing a resource is not a creation.
+			if current != nil {
+				w = &responseWriterNoContent{ResponseWriter: w}
+			}
+		}
+	}
+
 	// Runs the WebDAV.
 	user.ServeHTTP(w, r)
 }
@@ -291,4 +338,25 @@ type responseWriterNoBody struct {
 
 func (w responseWriterNoBody) Write(data []byte) (int, error) {
 	return len(data), nil
+}
+
+// responseWriterNoContent replaces the status 201 Created by 204 No Content.
+type responseWriterNoContent struct {
+	http.ResponseWriter
+	replaced bool
+}
+
+func (w *responseWriterNoContent) WriteHeader(status int) {
+	if status == http.StatusCreated {
+		status = http.StatusNoContent
+		w.replaced = true
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *responseWriterNoContent) Write(data []byte) (int, error) {
+	if w.replaced {
+		return len(data), nil
+	}
+	return w.ResponseWriter.Write(data)
 }

@@ -2,12 +2,30 @@ package lib
 
 import (
 	"context"
+	"io"
 	"mime"
 	"os"
 	"path"
+	"time"
 
 	"golang.org/x/net/webdav"
 )
+
+type requestInfoKey struct{}
+
+// requestInfo carries details of the HTTP request down to the file system.
+type requestInfo struct {
+	method string
+	// mtime is the modification time requested by the client for the file
+	// being uploaded, if any. onMtime is called once it has been applied.
+	mtime   time.Time
+	onMtime func()
+}
+
+func getRequestInfo(ctx context.Context) *requestInfo {
+	info, _ := ctx.Value(requestInfoKey{}).(*requestInfo)
+	return info
+}
 
 // Dir wraps a [webdav.Dir], optionally disabling content sniffing and hiding
 // directory entries that the user is not allowed to read.
@@ -29,17 +47,43 @@ func (d Dir) Stat(ctx context.Context, name string) (os.FileInfo, error) {
 }
 
 func (d Dir) OpenFile(ctx context.Context, name string, flag int, perm os.FileMode) (webdav.File, error) {
+	info := getRequestInfo(ctx)
+
 	file, err := d.Dir.OpenFile(ctx, name, flag, perm)
-	if err != nil || (!d.noSniff && d.visible == nil) {
-		return file, err
+	if err != nil && info != nil && info.method == "PROPPATCH" && flag == os.O_RDWR {
+		// Directories cannot be opened for writing, but their properties
+		// can still be changed.
+		file, err = d.Dir.OpenFile(ctx, name, os.O_RDONLY, perm)
+	}
+	if err != nil {
+		return nil, err
 	}
 
-	return wrappedFile{
+	// Serve the plain file when reading its contents, which lets net/http use
+	// sendfile.
+	if !d.noSniff && d.visible == nil && info != nil {
+		switch info.method {
+		case "GET", "HEAD", "POST":
+			return file, nil
+		}
+	}
+
+	wf := &wrappedFile{
 		File:    file,
 		name:    path.Clean("/" + name),
 		noSniff: d.noSniff,
 		visible: d.visible,
-	}, nil
+	}
+
+	if info != nil {
+		wf.method = info.method
+		if info.method == "PUT" && flag&os.O_TRUNC != 0 && !info.mtime.IsZero() {
+			wf.mtime = info.mtime
+			wf.onMtime = info.onMtime
+		}
+	}
+
+	return wf, nil
 }
 
 type noSniffFileInfo struct {
@@ -59,11 +103,40 @@ func (w noSniffFileInfo) ContentType(ctx context.Context) (contentType string, e
 type wrappedFile struct {
 	webdav.File
 	name    string
+	method  string
 	noSniff bool
 	visible func(name string, isDir bool) bool
+	// mtime is applied to the file once its contents have been written.
+	mtime   time.Time
+	onMtime func()
 }
 
-func (f wrappedFile) Stat() (os.FileInfo, error) {
+// realPath returns the path of the file in the operating system.
+func (f *wrappedFile) realPath() (string, bool) {
+	if n, ok := f.File.(interface{ Name() string }); ok {
+		return n.Name(), true
+	}
+	return "", false
+}
+
+// applyMtime sets the modification time requested by the client. It is called
+// when the file is stat'ed or closed, both of which happen after writing.
+func (f *wrappedFile) applyMtime() {
+	if f.mtime.IsZero() {
+		return
+	}
+
+	mtime := f.mtime
+	f.mtime = time.Time{}
+
+	if name, ok := f.realPath(); ok && os.Chtimes(name, mtime, mtime) == nil && f.onMtime != nil {
+		f.onMtime()
+	}
+}
+
+func (f *wrappedFile) Stat() (os.FileInfo, error) {
+	f.applyMtime()
+
 	info, err := f.File.Stat()
 	if err != nil || !f.noSniff {
 		return info, err
@@ -72,7 +145,20 @@ func (f wrappedFile) Stat() (os.FileInfo, error) {
 	return noSniffFileInfo{info}, nil
 }
 
-func (f wrappedFile) Readdir(count int) ([]os.FileInfo, error) {
+func (f *wrappedFile) Close() error {
+	f.applyMtime()
+	return f.File.Close()
+}
+
+// ReadFrom keeps the optimized copy of [os.File] available for uploads.
+func (f *wrappedFile) ReadFrom(r io.Reader) (int64, error) {
+	if rf, ok := f.File.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(struct{ io.Writer }{f.File}, r)
+}
+
+func (f *wrappedFile) Readdir(count int) ([]os.FileInfo, error) {
 	fis, err := f.File.Readdir(count)
 	if err != nil {
 		return nil, err
